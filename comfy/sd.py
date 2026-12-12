@@ -27,6 +27,7 @@ import comfy.ldm.cogvideo.vae
 import comfy.ldm.hunyuan_video.vae
 import comfy.ldm.mmaudio.vae.autoencoder
 import comfy.ldm.audio.vae_sa3
+import comfy.ldm.ace.music_flash_decoder
 import comfy.ldm.minimax_music.dav
 import comfy.ldm.modules.diffusionmodules.model
 import comfy.pixel_space_convert
@@ -102,6 +103,7 @@ import comfy.text_encoders.fibo2
 import comfy.text_encoders.pan2
 
 import comfy.model_patcher
+import comfy.model_state
 import comfy.lora
 import comfy.lora_convert
 import comfy.hooks
@@ -483,7 +485,8 @@ class CLIP:
     def get_key_patches(self):
         return self.patcher.get_key_patches()
 
-    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True):
+    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True, state=None):
+        """Generate tokens into a model state, reusing the CLIP's managed state model."""
         self.cond_stage_model.reset_clip_options()
 
         self.load_model(tokens)
@@ -491,7 +494,12 @@ class CLIP:
         self.cond_stage_model.set_clip_options({"layer": None})
         self.cond_stage_model.set_clip_options({"execution_device": device})
 
+        if state is None:
+            state = comfy.model_state.ModelState()
+            model_management.register_ephemeral_model(state)
+        state.owner = self.patcher
         with model_management.cuda_device_context(device), comfy.ops.use_quantized_matmul(self.cond_stage_model, device):
+            self.cond_stage_model.set_clip_options({"model_state": state})
             return self.cond_stage_model.generate(tokens, do_sample=do_sample, max_length=max_length, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty, seed=seed, presence_penalty=presence_penalty, mtp=mtp)
 
     def decode(self, token_ids, skip_special_tokens=True):
@@ -553,6 +561,19 @@ class VAE:
                 self.memory_used_decode = lambda shape, dtype: (shape[-1] * 512 * 1400 + 800_000_000) * model_management.dtype_size(dtype)
                 def _no_encode(*args, **kwargs):
                     raise RuntimeError("MiniMax Music3 DAV cannot encode audio")
+                self.memory_used_encode = _no_encode
+            elif "bottleneck_block.act.inverse_beta" in sd and "pre_split_block.transposed_conv.weight" in sd:
+                self.first_stage_model = comfy.ldm.ace.music_flash_decoder.AceMusicFlashDecoder(comfy.ops.disable_weight_init)
+                self.latent_channels = 128
+                self.output_channels = 2
+                self.upscale_ratio = self.downscale_ratio = 1920
+                self.audio_sample_rate = 48000
+                self.latent_dim = 1
+                self.process_input = self.process_output = lambda audio: audio
+                self.working_dtypes = [torch.float16, torch.float32]
+                self.memory_used_decode = lambda shape, dtype: min(128, shape[-1]) * 4 * 2048 * 512 * model_management.dtype_size(dtype)
+                def _no_encode(*args, **kwargs):
+                    raise RuntimeError("ACE Music Flash provides a decode-only audio model")
                 self.memory_used_encode = _no_encode
             elif "decoder.mid.block_1.mix_factor" in sd:
                 encoder_config = {'double_z': True, 'z_channels': 4, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128, 'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0}
@@ -1919,6 +1940,7 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         if clip_type == CLIPType.YUE2 and "yue2_tokenizer_json" in clip_data[0]:
             tokenizer_data["yue2_tokenizer_json"] = clip_data[0].pop("yue2_tokenizer_json")
             detect = comfy.text_encoders.hunyuan_video.llama_detect(clip_data[0])
+            detect["num_hidden_layers"] = comfy.text_encoders.yue2.layer_count(clip_data[0])
             clip_target.clip = comfy.text_encoders.yue2.te(**detect)
             clip_target.tokenizer = comfy.text_encoders.yue2.YuE2Tokenizer
         elif clip_type == CLIPType.MINIMAX and "model.audio_decoder.projection.weight" in clip_data[0]:
